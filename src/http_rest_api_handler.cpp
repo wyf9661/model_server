@@ -58,6 +58,7 @@
 #include "model_metric_reporter.hpp"
 #include "modelinstance.hpp"
 #include "modelinstanceunloadguard.hpp"
+#include "openai_error_utils.hpp"
 #include "src/servable_management/modelmanager.hpp"
 #include "profiler.hpp"
 #include "rest_parser.hpp"
@@ -633,15 +634,10 @@ static std::shared_ptr<const GraphMetadata> getServableMetadata(const ModelManag
 Status HttpRestApiHandler::processRetrieveModelRequest(const std::string& name, std::string& response) {
     const auto names = modelManager.getNamesOfAvailableServables();
     const bool available = std::find(names.begin(), names.end(), name) != names.end();
-
     rapidjson::StringBuffer buffer;
     rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
     if (!available) {
-        writer.StartObject();
-        writer.String("error");
-        writer.String("Model not found");
-        writer.EndObject();
-        response = buffer.GetString();
+        response = makeOpenAIErrorBody("Model not found", StatusCode::MODEL_NOT_LOADED);
         return StatusCode::MODEL_NOT_LOADED;
     }
     time_t timestamp;
@@ -798,14 +794,8 @@ Status HttpRestApiHandler::processOpenAI(const std::string_view uri, const HttpR
             status = executor->inferStream(*request, *serverReaderWriter, executionContext);
 
             if (!status.ok()) {
-                rapidjson::StringBuffer buffer;
-                rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
-                writer.StartObject();
-                writer.String("error");
-                writer.String(status.string().c_str());
-                writer.EndObject();
                 const auto httpStatus = status.getCode() == StatusCode::MEDIAPIPE_DEFINITION_NOT_LOADED_ANYMORE ? HTTPStatusCode::NOT_FOUND : HTTPStatusCode::BAD_REQUEST;
-                serverReaderWriter->PartialReplyWithStatus(buffer.GetString(), httpStatus);
+                serverReaderWriter->PartialReplyWithStatus(makeOpenAIErrorBody(status), httpStatus);
             }
         });
         return StatusCode::PARTIAL_END;

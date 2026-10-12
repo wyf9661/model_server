@@ -112,7 +112,7 @@ cmake(
         "CMAKE_POSITION_INDEPENDENT_CODE": "ON",
         "FORCE_SHARED_CRT": "OFF",
         "SIMPLE_INSTALL": "OFF",
-        "CMAKE_CXX_FLAGS": "-D_GLIBCXX_USE_CXX11_ABI=1 -Wno-error=deprecated-declarations -Wuninitialized\",
+        "CMAKE_CXX_FLAGS": "-D_GLIBCXX_USE_CXX11_ABI=1 -Wno-error=deprecated-declarations -Wno-error=array-bounds -Wuninitialized\",
         {openssl_cache_entry}
     }} | select({{
            "//conditions:default": dict(

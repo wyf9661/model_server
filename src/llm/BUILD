@@ -39,6 +39,7 @@ ovms_cc_library(
         "//src/metrics:libovms_metric_provider",
         "//src/metrics:libovmsmetrics",
         "//src:libovmslogging",
+        "//src:libovms_request_status_registry",
         "//src:libovmsstring_utils",],
     visibility = ["//visibility:public"],
     alwayslink = 1, # needed, so the calculator can be registered by MediaPipe
@@ -747,6 +748,7 @@ ovms_cc_library(
         "//src:executor_base",
         "//src:libmodelconfigjsonparser",
         "//src:libovmslogging",
+        "//src:libovms_request_status_registry",
         "//src:libovmsstatus",
         "//src/mediapipe_internal:mediapipe_utils",
         "//src:libovmsprofiler",

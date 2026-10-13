@@ -229,6 +229,15 @@ ovms_cc_library(
     visibility = ["//visibility:public",],
 )
 ovms_cc_library(
+    name = "libovms_request_status_registry",
+    hdrs = ["request_status_registry.hpp"],
+    srcs = ["request_status_registry.cpp"],
+    deps = [
+        "libovmslogging",
+    ],
+    visibility = ["//visibility:public",],
+)
+ovms_cc_library(
     name = "servable",
     hdrs = ["servable.hpp"],
 )
@@ -885,6 +894,7 @@ ovms_cc_library(
             "libovms_cliparser",
             "libovms_config",
             "//src/mediapipe_internal:pipelinedefinitionstatus",
+            "//src:libovms_request_status_registry",
             "ovms_exit_codes",
             "libovms_execution_context",
             "executingstreamidguard",

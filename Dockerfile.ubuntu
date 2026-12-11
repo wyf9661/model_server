@@ -301,7 +301,7 @@ COPY package.json /ovms/
 # hadolint ignore=DL3059
 
 RUN --mount=type=secret,id=gitconfig,target=/root/.gitconfig,required=false \
-    bazel build --repo_env=GIT_CONFIG_GLOBAL=/root/.gitconfig \
+    bazel build --disk_cache=/tmp/nocache --distdir=/ovms/third_party/.distdir --experimental_downloader_config=/ovms/third_party/.distdir/rewrites.cfg --repo_env=GIT_CONFIG_GLOBAL=/root/.gitconfig \
         --jobs=$JOBS ${debug_bazel_flags} //:ovms_dependencies @com_google_googletest//:gtest
 
 COPY src/ /ovms/src/
@@ -328,8 +328,9 @@ RUN bash -c "sed -i -e 's|REPLACE_PROJECT_VERSION|${PROJECT_VERSION}|g' /ovms/sr
 
 WORKDIR /patchelf
 # hadolint ignore=DL3003
-RUN wget -q https://github.com/NixOS/patchelf/archive/0.10.tar.gz && \
-    echo "b3cb6bdedcef5607ce34a350cf0b182eb979f8f7bc31eae55a93a70a3f020d13  0.10.tar.gz" | sha256sum -c - && \
+# 2026-12-10：2M 出口下 wget github 常失败（exit 4），改为用构建上下文里的归档，sha256 照旧校验。
+COPY patchelf-0.10.tar.gz 0.10.tar.gz
+RUN echo "b3cb6bdedcef5607ce34a350cf0b182eb979f8f7bc31eae55a93a70a3f020d13  0.10.tar.gz" | sha256sum -c - && \
     tar -xf 0.10.tar.gz && cd patchelf-0.10 && \
     ./bootstrap.sh && ./configure && make && make install
 
@@ -346,7 +347,7 @@ ARG OPTIMIZE_BUILDING_TESTS=0
 # Builds unit tests together with ovms server in one step
 # It speeds up CI when tests are executed outside of the image building
 # hadolint ignore=SC2046
-RUN --mount=type=secret,id=gitconfig,target=/root/.gitconfig,required=false if [ "$FUZZER_BUILD" == "0" ]; then bazel build --jobs=$JOBS ${debug_bazel_flags} ${minitrace_flags} //src:ovms \
+RUN --mount=type=secret,id=gitconfig,target=/root/.gitconfig,required=false if [ "$FUZZER_BUILD" == "0" ]; then bazel build --disk_cache=/tmp/nocache --distdir=/ovms/third_party/.distdir --experimental_downloader_config=/ovms/third_party/.distdir/rewrites.cfg --jobs=$JOBS ${debug_bazel_flags} ${minitrace_flags} //src:ovms \
     //src/python:libovmspython //src/python:libpython_calculators \
     $(if [ "${OPTIMIZE_BUILDING_TESTS}" == "1" ] ; then echo -n "//src:ovms_test //src:python_runtime_library_test"; fi); fi;
 
@@ -354,7 +355,7 @@ RUN --mount=type=secret,id=gitconfig,target=/root/.gitconfig,required=false if [
 # Set ESPEAK=0 to skip the espeak build.
 ARG ESPEAK=1
 # hadolint ignore=DL3059
-RUN --mount=type=secret,id=gitconfig,target=/root/.gitconfig,required=false if [ "$ESPEAK" == "1" ]; then bazel build --jobs=$JOBS ${debug_bazel_flags} //third_party:espeak_ng //third_party:espeak_ng_data; fi
+RUN --mount=type=secret,id=gitconfig,target=/root/.gitconfig,required=false if [ "$ESPEAK" == "1" ]; then bazel build --disk_cache=/tmp/nocache --distdir=/ovms/third_party/.distdir --experimental_downloader_config=/ovms/third_party/.distdir/rewrites.cfg --jobs=$JOBS ${debug_bazel_flags} //third_party:espeak_ng //third_party:espeak_ng_data; fi
 
 ARG RUN_TESTS=0
 RUN if [ "$RUN_TESTS" == "1" ] ; then mkdir -p demos/common/export_models/ && mv export_model.py demos/common/export_models/ && ./prepare_llm_models.sh /ovms/src/test/llm_testing docker && ./run_unit_tests.sh ; fi
@@ -377,15 +378,15 @@ ARG CAPI_FLAGS="--strip=always --config mp_off --//:distro=ubuntu"
 ARG JOBS=40
 ARG FUZZER_BUILD=0
 WORKDIR /ovms
-RUN --mount=type=secret,id=gitconfig,target=/root/.gitconfig,required=false bazel build --jobs=$JOBS ${CAPI_FLAGS} //src:ovms_shared //src:ovms_optional_plugins
+RUN --mount=type=secret,id=gitconfig,target=/root/.gitconfig,required=false bazel build --disk_cache=/tmp/nocache --distdir=/ovms/third_party/.distdir --experimental_downloader_config=/ovms/third_party/.distdir/rewrites.cfg --jobs=$JOBS ${CAPI_FLAGS} //src:ovms_shared //src:ovms_optional_plugins
 
 # C-API benchmark app
-RUN --mount=type=secret,id=gitconfig,target=/root/.gitconfig,required=false if [ "$FUZZER_BUILD" == "0" ]; then bazel build --jobs=$JOBS ${CAPI_FLAGS} //src:capi_benchmark && ./bazel-bin/src/capi_benchmark --config_path /ovms/src/test/configs/config_cpu_dummy.json --niter 2 --nstreams 1 --servable_name "dummy"; fi;
+RUN --mount=type=secret,id=gitconfig,target=/root/.gitconfig,required=false if [ "$FUZZER_BUILD" == "0" ]; then bazel build --disk_cache=/tmp/nocache --distdir=/ovms/third_party/.distdir --experimental_downloader_config=/ovms/third_party/.distdir/rewrites.cfg --jobs=$JOBS ${CAPI_FLAGS} //src:capi_benchmark && ./bazel-bin/src/capi_benchmark --config_path /ovms/src/test/configs/config_cpu_dummy.json --niter 2 --nstreams 1 --servable_name "dummy"; fi;
 
 ARG FUZZER_BUILD=0
 # C api app with bazel
 # hadolint ignore=DL3059
-RUN --mount=type=secret,id=gitconfig,target=/root/.gitconfig,required=false if [ "$FUZZER_BUILD" == "0" ]; then bazel build ${CAPI_FLAGS} --jobs $JOBS //src:capi_cpp_example; fi;
+RUN --mount=type=secret,id=gitconfig,target=/root/.gitconfig,required=false if [ "$FUZZER_BUILD" == "0" ]; then bazel build --disk_cache=/tmp/nocache --distdir=/ovms/third_party/.distdir --experimental_downloader_config=/ovms/third_party/.distdir/rewrites.cfg ${CAPI_FLAGS} --jobs $JOBS //src:capi_cpp_example; fi;
 
 # C-api C/C++ app with gcc
 COPY MakefileCapi /ovms/

@@ -207,6 +207,14 @@ public:
                     trackedRequestId = executionContext->apiHandler->getResponseId();
                     RequestStatusRegistry::instance().registerRequest(
                         trackedRequestId, executionContext->apiHandler->getModelName());
+                    SPDLOG_LOGGER_INFO(llm_calculator_logger,
+                        "LLMCalculator [{}] TRACKING request id={} registry_size={}",
+                        cc->NodeName(), trackedRequestId, RequestStatusRegistry::instance().size());
+                } else {
+                    SPDLOG_LOGGER_INFO(llm_calculator_logger,
+                        "LLMCalculator [{}] NOT TRACKING: apiHandler={} endpoint={}",
+                        cc->NodeName(), executionContext->apiHandler != nullptr,
+                        static_cast<int>(executionContext->endpoint));
                 }
 
                 // Runs necessary preprocessing on the input data like chat template application, tokenization or operations on visual data etc.

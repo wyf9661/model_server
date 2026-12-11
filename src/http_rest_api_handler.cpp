@@ -61,6 +61,10 @@
 #include "modelinstanceunloadguard.hpp"
 #include "openai_error_utils.hpp"
 #include "request_status_registry.hpp"
+
+#include <dlfcn.h>
+
+#include <cstdio>
 #include "src/servable_management/modelmanager.hpp"
 #include "profiler.hpp"
 #include "rest_parser.hpp"
@@ -669,10 +673,68 @@ const char* requestStatusToString(ovms::RequestLifecycleStatus status) {
 void writeJsonString(rapidjson::Writer<rapidjson::StringBuffer>& writer, const std::string& value) {
     writer.String(value.c_str(), static_cast<rapidjson::SizeType>(value.size()));
 }
+
+// LLM calculator 与 REST handler 在不同共享库里各有一份 RequestStatusRegistry。
+// 注册发生在 libovms_mediapipe_runtime_shared.so 里的那份，所以查询必须走它导出的
+// C 接口（见 request_status_registry.cpp 的 ovms_status_*_json），否则永远查空。
+using StatusListJsonFn = char* (*)();
+using StatusOneJsonFn = char* (*)(const char*);
+
+// 注意：不能用 dlsym(RTLD_DEFAULT)。ovms 主程序也链接了同一份 registry 实现，
+// 并因为显式 visibility("default") 导出了同名符号；RTLD_DEFAULT 会命中先加载的
+// 主程序那份（永远是空 registry）。必须用 RTLD_NOLOAD 精确取 mediapipe runtime
+// 那个 .so 的 handle，dlsym 才是 calculator 实际写入的那份。
+void* statusBridgeHandle() {
+    static void* h = []() -> void* {
+        const char* candidates[] = {
+            "/ovms/lib/libovms_mediapipe_runtime_shared.so",
+            "libovms_mediapipe_runtime_shared.so",
+        };
+        for (const char* p : candidates) {
+            if (void* hh = dlopen(p, RTLD_NOW | RTLD_NOLOAD))
+                return hh;
+        }
+        return nullptr;
+    }();
+    return h;
+}
+
+StatusListJsonFn resolveStatusListFn() {
+    static StatusListJsonFn fn = []() -> StatusListJsonFn {
+        void* h = statusBridgeHandle();
+        void* sym = h ? dlsym(h, "ovms_status_list_json") : nullptr;
+        std::fprintf(stderr, "[status-bridge] handle=%p dlsym(list)=%p\n", h, sym);
+        std::fflush(stderr);
+        return reinterpret_cast<StatusListJsonFn>(sym);
+    }();
+    return fn;
+}
+
+StatusOneJsonFn resolveStatusOneFn() {
+    static StatusOneJsonFn fn = []() -> StatusOneJsonFn {
+        void* h = statusBridgeHandle();
+        void* sym = h ? dlsym(h, "ovms_status_request_json") : nullptr;
+        std::fprintf(stderr, "[status-bridge] handle=%p dlsym(one)=%p\n", h, sym);
+        std::fflush(stderr);
+        return reinterpret_cast<StatusOneJsonFn>(sym);
+    }();
+    return fn;
+}
+
 }  // namespace
 
 Status HttpRestApiHandler::processRequestStatus(const HttpRequestComponents& request_components, std::string& response) {
     const std::string& requestId = request_components.request_id;
+    if (auto fn = resolveStatusOneFn()) {
+        char* json = fn(requestId.c_str());
+        if (!json) {
+            response = makeOpenAIErrorBody("Request not found or no longer tracked", StatusCode::REST_NOT_FOUND);
+            return StatusCode::REST_NOT_FOUND;
+        }
+        response.assign(json);
+        std::free(json);
+        return StatusCode::OK;
+    }
     auto& registry = RequestStatusRegistry::instance();
     auto snapshot = registry.query(requestId);
     if (!snapshot.has_value()) {
@@ -739,6 +801,14 @@ Status HttpRestApiHandler::processRequestStatus(const HttpRequestComponents& req
 }
 
 Status HttpRestApiHandler::processRequestStatusList(std::string& response) {
+    if (auto fn = resolveStatusListFn()) {
+        char* json = fn();
+        if (json) {
+            response.assign(json);
+            std::free(json);
+            return StatusCode::OK;
+        }
+    }
     auto inFlight = RequestStatusRegistry::instance().listInFlight();
     rapidjson::StringBuffer buffer;
     rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);

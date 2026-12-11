@@ -72,6 +72,19 @@ void ContinuousBatchingServable::recordCompletedRequestMetrics(GenAiServableExec
     if (metricReporter->hasCompletedRequestMetricsEnabled()) {
         metricReporter->observeCompletedRequest(makeRequestMetricsSnapshot(*executionContext.perfMetrics));
     }
+    // Terminal record for the request-status registry. Same point as the metrics:
+    // generation finished successfully and the perf metrics are available, so the
+    // registry can derive startedAtUs = scheduledAtUs + ttftUs.
+    if (executionContext.apiHandler) {
+        int64_t ttftUs = -1;
+        if (executionContext.perfMetrics) {
+            const double ttftMs = executionContext.perfMetrics->get_ttft().mean;
+            if (ttftMs > 0.0)
+                ttftUs = static_cast<int64_t>(ttftMs * 1000.0);
+        }
+        RequestStatusRegistry::instance().markCompleted(
+            executionContext.apiHandler->getResponseId(), ttftUs);
+    }
 }
 
 absl::Status ContinuousBatchingServable::validateEndpoint(Endpoint endpoint) const {
@@ -144,6 +157,10 @@ absl::Status ContinuousBatchingServable::scheduleExecution(std::shared_ptr<GenAi
 
     auto status = addRequestToPipeline(cbExecutionContext);
     if (!status.ok()) {
+        if (executionContext->apiHandler) {
+            RequestStatusRegistry::instance().markFailed(
+                executionContext->apiHandler->getResponseId(), status.ToString());
+        }
         return status;
     }
 
@@ -152,6 +169,12 @@ absl::Status ContinuousBatchingServable::scheduleExecution(std::shared_ptr<GenAi
     // mid-flight callback for unary requests).
     if (executionContext->apiHandler) {
         auto pipeline = properties->pipeline;
+        // Register before attaching: attachScheduledProbe is a no-op for ids the
+        // registry does not know yet, and the completion id exists from parsing.
+        RequestStatusRegistry::instance().registerRequest(
+            executionContext->apiHandler->getResponseId(),
+            executionContext->apiHandler->getModelName());
+        RequestStatusRegistry::instance().markScheduled(executionContext->apiHandler->getResponseId());
         RequestStatusRegistry::instance().attachScheduledProbe(
             executionContext->apiHandler->getResponseId(),
             [pipeline]() -> std::optional<size_t> {
@@ -181,14 +204,23 @@ static ov::genai::GenerationOutput prepareEmptyStopReasonOutput() {
     return out;
 }
 
+static void markCancelled(GenAiServableExecutionContext& executionContext) {
+    if (executionContext.apiHandler) {
+        RequestStatusRegistry::instance().markFailed(
+            executionContext.apiHandler->getResponseId(), "CANCELLED");
+    }
+}
+
 absl::Status ContinuousBatchingServable::readCompleteExecutionResults(std::shared_ptr<GenAiServableExecutionContext>& executionContext) {
     auto cbExecutionContext = std::static_pointer_cast<ContinuousBatchingServableExecutionContext>(executionContext);
     if (cbExecutionContext->payload.client->isDisconnected()) {
+        markCancelled(*executionContext);
         return absl::CancelledError();
     }
 
     cbExecutionContext->generationOutputs = cbExecutionContext->generationHandle->read_all();
     if (cbExecutionContext->generationHandle->get_status() == ov::genai::GenerationStatus::STOP) {
+        markCancelled(*executionContext);
         return absl::CancelledError();
     }
     if (cbExecutionContext->generationOutputs.size() == 0) {
@@ -201,11 +233,13 @@ absl::Status ContinuousBatchingServable::readCompleteExecutionResults(std::share
 absl::Status ContinuousBatchingServable::readPartialExecutionResults(std::shared_ptr<GenAiServableExecutionContext>& executionContext) {
     auto cbExecutionContext = std::static_pointer_cast<ContinuousBatchingServableExecutionContext>(executionContext);
     if (cbExecutionContext->payload.client->isDisconnected()) {
+        markCancelled(*executionContext);
         return absl::CancelledError();
     }
     // Streaming scenario
     // Each iteration is single execution of Process() method in the calculator
     if (cbExecutionContext->generationHandle->get_status() == ov::genai::GenerationStatus::STOP) {
+        markCancelled(*executionContext);
         return absl::CancelledError();
     }
 
@@ -218,6 +252,9 @@ absl::Status ContinuousBatchingServable::readPartialExecutionResults(std::shared
             cbExecutionContext->generationOutputs = {prepareEmptyStopReasonOutput()};
         } else {
             cbExecutionContext->generationOutputs = {generationOutputs.begin()->second};
+        }
+        if (executionContext->apiHandler && !cbExecutionContext->generationOutputs.empty()) {
+            RequestStatusRegistry::instance().markStarted(executionContext->apiHandler->getResponseId());
         }
         if (cbExecutionContext->generationOutputs[0].finish_reason != ov::genai::GenerationFinishReason::NONE) {
             executionContext->perfMetrics = std::make_unique<ov::genai::PerfMetrics>(cbExecutionContext->generationHandle->get_perf_metrics());

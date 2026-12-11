@@ -234,6 +234,8 @@ ovms_cc_library(
     srcs = ["request_status_registry.cpp"],
     deps = [
         "libovmslogging",
+        # 跨共享库桥接要把快照序列化成 JSON（见 request_status_registry.cpp 的 ovms_status_*_json）
+        "@com_github_tencent_rapidjson//:rapidjson",
     ],
     visibility = ["//visibility:public",],
 )

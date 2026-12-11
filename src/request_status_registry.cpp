@@ -16,6 +16,13 @@
 #include "request_status_registry.hpp"
 
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+#include <rapidjson/stringbuffer.h>
+#include <rapidjson/writer.h>
 
 namespace ovms {
 
@@ -197,5 +204,149 @@ void RequestStatusRegistry::evictOldTerminalLocked() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 跨共享库桥接（2026-12-11）
+//
+// LLM calculator 与 HTTP REST handler 分别链接进 libovms_mediapipe_runtime_shared.so
+// 和 ovms 主程序，于是同一个进程里存在**两份** RequestStatusRegistry 静态单例：
+// calculator 把请求注册进 .so 里的那份，HTTP 的 /v3/requests 却查主程序那份，
+// 结果永远是空列表、按 id 永远 404。
+//
+// 这里把 .so 里的那份以 C 接口导出（.so 用 -fvisibility=default 编译），主程序的
+// handler 通过 dlsym(RTLD_DEFAULT) 取用，从而不改动现有链接结构。
+// 返回的字符串由 malloc 分配，调用方负责 free()；未找到返回 nullptr。
+// ---------------------------------------------------------------------------
+namespace {
+
+const char* lifecycleToStringBridge(RequestLifecycleStatus status) {
+    switch (status) {
+        case RequestLifecycleStatus::QUEUED: return "queued";
+        case RequestLifecycleStatus::RUNNING: return "running";
+        case RequestLifecycleStatus::COMPLETED: return "completed";
+        case RequestLifecycleStatus::FAILED: return "failed";
+    }
+    return "unknown";
+}
+
+int64_t nowUsLocal() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+void writeStr(rapidjson::Writer<rapidjson::StringBuffer>& w, const std::string& v) {
+    w.String(v.c_str(), static_cast<rapidjson::SizeType>(v.size()));
+}
+
+std::string serializeStatusList() {
+    auto& registry = RequestStatusRegistry::instance();
+    auto inFlight = registry.listInFlight();
+    rapidjson::StringBuffer buffer;
+    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+    writer.StartObject();
+    writer.String("in_flight");
+    writer.Uint64(inFlight.size());
+    writer.String("requests");
+    writer.StartArray();
+    for (const auto& snap : inFlight) {
+        writer.StartObject();
+        writer.String("id");
+        writeStr(writer, snap.id);
+        writer.String("model");
+        writeStr(writer, snap.model);
+        writer.String("status");
+        writer.String(lifecycleToStringBridge(snap.status));
+        writer.String("queue_position");
+        writer.Uint64(snap.queuePosition);
+        writer.String("submitted_at_us");
+        writer.Int64(snap.submittedAtUs);
+        writer.String("wait_ms");
+        const int64_t now = nowUsLocal();
+        const int64_t startOrNow = snap.startedAtUs > 0 ? snap.startedAtUs : now;
+        writer.Int64((startOrNow - snap.submittedAtUs) / 1000);
+        writer.EndObject();
+    }
+    writer.EndArray();
+    writer.EndObject();
+    return std::string(buffer.GetString(), buffer.GetSize());
+}
+
+std::optional<std::string> serializeStatusOne(const std::string& id) {
+    auto& registry = RequestStatusRegistry::instance();
+    auto snapshot = registry.query(id);
+    if (!snapshot.has_value())
+        return std::nullopt;
+    const auto& snap = *snapshot;
+    const int64_t now = nowUsLocal();
+    const int64_t startOrNow = snap.startedAtUs > 0 ? snap.startedAtUs : now;
+
+    rapidjson::StringBuffer buffer;
+    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+    writer.StartObject();
+    writer.String("id");
+    writeStr(writer, snap.id);
+    writer.String("model");
+    writeStr(writer, snap.model);
+    writer.String("status");
+    writer.String(lifecycleToStringBridge(snap.status));
+    writer.String("queue_position");
+    if (snap.queuePosition > 0) writer.Uint64(snap.queuePosition); else writer.Null();
+    writer.String("in_flight");
+    writer.Uint64(registry.listInFlight().size());
+    writer.String("submitted_at_us");
+    writer.Int64(snap.submittedAtUs);
+    writer.String("scheduled_at_us");
+    if (snap.scheduledAtUs > 0) writer.Int64(snap.scheduledAtUs); else writer.Null();
+    writer.String("started_at_us");
+    if (snap.startedAtUs > 0) writer.Int64(snap.startedAtUs); else writer.Null();
+    writer.String("completed_at_us");
+    if (snap.completedAtUs > 0) writer.Int64(snap.completedAtUs); else writer.Null();
+    writer.String("wait_ms");
+    writer.Int64((startOrNow - snap.submittedAtUs) / 1000);
+    writer.String("ttft_ms");
+    if (snap.ttftUs >= 0) writer.Int64(snap.ttftUs / 1000); else writer.Null();
+    writer.String("error");
+    if (snap.error.empty()) writer.Null(); else writeStr(writer, snap.error);
+    writer.EndObject();
+    return std::string(buffer.GetString(), buffer.GetSize());
+}
+
+char* dupString(const std::string& s) {
+    char* out = static_cast<char*>(std::malloc(s.size() + 1));
+    if (!out) return nullptr;
+    std::memcpy(out, s.c_str(), s.size() + 1);
+    return out;
+}
+
+}  // namespace
+
+extern "C" {
+
+// 由 libovms_mediapipe_runtime_shared.so 导出，供 ovms 主程序的 REST handler 调用。
+// 显式 visibility：本库用 -fvisibility=hidden 编译，不加这个 dlsym 找不到。
+__attribute__((visibility("default"))) char* ovms_status_list_json(void) {
+    try {
+        return dupString(serializeStatusList());
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+__attribute__((visibility("default"))) char* ovms_status_request_json(const char* id) {
+    try {
+        if (!id) return nullptr;
+        std::fprintf(stderr, "[status-bridge] query id=%s registry_size=%zu\n", id,
+                     RequestStatusRegistry::instance().size());
+        std::fflush(stderr);
+        auto one = serializeStatusOne(std::string(id));
+        if (!one.has_value()) return nullptr;
+        return dupString(*one);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+}  // extern "C"
 
 }  // namespace ovms
